@@ -1,0 +1,158 @@
+"""Periodically cached flat-file blocklists, matched with an in-memory CIDR
+interval set (bisect-based, O(log n), pure stdlib — no pytricia needed)."""
+
+import asyncio
+import bisect
+import collections
+import heapq
+import ipaddress
+import time
+from dataclasses import dataclass, field
+
+from . import config, net
+
+SOURCES = {
+    "firehol_level1": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
+    "firehol_level2": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset",
+    "tor_exits": "https://check.torproject.org/torbulkexitlist",
+    "dm_tor": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/dm_tor.ipset",
+    "et_tor": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/et_tor.ipset",
+    "socks_proxies": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/socks_proxy_7d.ipset",
+    "spamhaus_drop": "https://www.spamhaus.org/drop/drop.txt",
+    "spamhaus_edrop": "https://www.spamhaus.org/drop/edrop.txt",
+}
+
+TOR_LISTS = {"tor_exits", "dm_tor", "et_tor"}
+PROXY_LISTS = {"socks_proxies"}
+DROP_LISTS = {"spamhaus_drop", "spamhaus_edrop"}
+BLOCK_LISTS = {"firehol_level1", "firehol_level2"}
+
+
+def parse_cidrs(text: str):
+    """Parse .netset / .ipset / DROP / plain-IP list text into networks.
+
+    Handles '#' comments (FireHOL), ';' comments (Spamhaus), bare IPs and
+    CIDR blocks; anything else is skipped.
+    """
+    networks = []
+    for line in text.splitlines():
+        token = line.split("#")[0].split(";")[0].strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+@dataclass
+class CIDRSet:
+    """Sorted, merged list of (start, end) integer ranges -> set of labels."""
+
+    _pending: list[tuple[int, int, str]] = field(default_factory=list)
+    _starts: list[int] = field(default_factory=list)
+    _ends: list[int] = field(default_factory=list)
+    _labels: list[set[str]] = field(default_factory=list)
+
+    def add(self, network: ipaddress.ip_network, label: str) -> None:
+        self._pending.append(
+            (int(network.network_address), int(network.broadcast_address), label)
+        )
+
+    def build(self) -> None:
+        """Cut all ranges into disjoint elementary segments so each lookup
+        returns exactly the labels covering the queried address."""
+        ranges = sorted(self._pending)
+        self._starts, self._ends, self._labels = [], [], []
+        self._pending = []
+        points = sorted({p for start, end, _ in ranges for p in (start, end + 1)})
+        active: list[tuple[int, str]] = []
+        labels_here: collections.Counter[str] = collections.Counter()
+        next_range = 0
+        for i, point in enumerate(points):
+            while next_range < len(ranges) and ranges[next_range][0] <= point:
+                _, end, label = ranges[next_range]
+                heapq.heappush(active, (end, label))
+                labels_here[label] += 1
+                next_range += 1
+            while active and active[0][0] < point:
+                _, label = heapq.heappop(active)
+                labels_here[label] -= 1
+                if not labels_here[label]:
+                    del labels_here[label]
+            if i + 1 >= len(points) or points[i + 1] == point:
+                continue
+            if labels_here:
+                self._starts.append(point)
+                self._ends.append(points[i + 1] - 1)
+                self._labels.append(set(labels_here))
+
+    def lookup(self, ip: str) -> list[str]:
+        value = int(ipaddress.ip_address(ip))
+        idx = bisect.bisect_right(self._starts, value) - 1
+        if idx >= 0 and value <= self._ends[idx]:
+            return sorted(self._labels[idx])
+        return []
+
+
+@dataclass
+class BlocklistStore:
+    refresh_after: float = 0.0
+    matchers: dict[str, CIDRSet] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+    _refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def ensure_loaded(self) -> None:
+        if time.monotonic() < self.refresh_after and self.matchers:
+            return
+        async with self._refreshing:
+            if time.monotonic() < self.refresh_after and self.matchers:
+                return
+            await self.refresh()
+
+    async def refresh(self) -> dict:
+        async def fetch_one(name: str, url: str) -> tuple[str, str | None]:
+            try:
+                return name, await net.get_text(url)
+            except Exception as exc:
+                return name, f"{type(exc).__name__}: {exc}"
+
+        results = await asyncio.gather(*(fetch_one(n, u) for n, u in SOURCES.items()))
+        matchers, counts, errors = {}, {}, {}
+        for name, text in results:
+            if not isinstance(text, str):
+                errors[name] = str(text)
+                continue
+            cidr_set = CIDRSet()
+            for network in parse_cidrs(text):
+                cidr_set.add(network, name)
+            cidr_set.build()
+            matchers[name] = cidr_set
+            counts[name] = len(cidr_set._starts)
+        self.matchers, self.counts, self.errors = matchers, counts, errors
+        self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
+        return self.status()
+
+    def lookup(self, ip: str) -> dict[str, list[str]]:
+        hits = {}
+        for name, cidr_set in self.matchers.items():
+            matched = cidr_set.lookup(ip)
+            if matched:
+                hits[name] = matched
+        return hits
+
+    def any_list(self, ip: str, names: set[str]) -> bool:
+        return any(name in self.matchers and self.matchers[name].lookup(ip) for name in names)
+
+    def status(self) -> dict:
+        return {
+            "loaded": bool(self.matchers),
+            "lists": {n: {"networks": self.counts.get(n, 0)} for n in SOURCES},
+            "errors": self.errors or None,
+            "refresh_seconds": config.BLOCKLIST_REFRESH_SECONDS,
+        }
+
+
+store = BlocklistStore()
