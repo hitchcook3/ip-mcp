@@ -1,7 +1,10 @@
-"""MCP tool definitions (stdio transport). Run with `ip-intel-mcp`."""
+"""MCP tool definitions. Transport: stdio by default, HTTP (SSE) when
+INTEL_TRANSPORT=sse — in that case the listener is bound to INTEL_HOST
+(127.0.0.1 unless explicitly overridden)."""
 
 import ipaddress
 import json
+import os
 
 from mcp.server.fastmcp import FastMCP
 
@@ -53,7 +56,13 @@ async def refresh_blocklists() -> str:
 
 
 def main() -> None:
-    mcp.run()
+    transport = os.environ.get("INTEL_TRANSPORT", "stdio").strip().lower()
+    if transport in ("sse", "streamable-http"):
+        mcp.settings.host = os.environ.get("INTEL_HOST", "127.0.0.1")
+        mcp.settings.port = int(os.environ.get("INTEL_PORT", "8000"))
+        mcp.run(transport)
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":

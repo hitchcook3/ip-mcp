@@ -51,6 +51,9 @@ Claude Desktop / any MCP client config:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `INTEL_TRANSPORT` | `stdio` | `stdio` (MCP client launches the process) or `sse` (HTTP server at `/sse`) |
+| `INTEL_HOST` | `127.0.0.1` | HTTP bind address — keep localhost unless you intend to expose it |
+| `INTEL_PORT` | `8000` | HTTP port |
 | `INTEL_DNS_SERVERS` | system resolver | Comma-separated nameservers. **Set this to a local recursive resolver** (Unbound, systemd-resolved) — Spamhaus ZEN returns error codes (127.255.255.x) for queries via 8.8.8.8 / 1.1.1.1 |
 | `INTEL_DNS_TIMEOUT` | `5` | DNS query timeout (s) |
 | `INTEL_HTTP_TIMEOUT` | `12` | HTTP timeout (s) |
@@ -91,9 +94,12 @@ docker compose run --rm ip-intel-mcp   # one-off instance for wiring into a clie
 docker compose down
 ```
 
-`docker-compose.yml` passes every `INTEL_*` variable through from your shell
-or a `.env` file — set `INTEL_DNS_SERVERS` there for the Spamhaus caveat
-above.
+`docker-compose.yml` serves HTTP on **http://127.0.0.1:8000/sse** — the port
+is published bound to `127.0.0.1`, so it is reachable from your machine only.
+Point an MCP client at that URL, or set `INTEL_TRANSPORT=stdio` in your
+`.env` and launch the container with `docker compose run --rm ip-intel-mcp`
+instead. Every other `INTEL_*` variable passes through from your shell or a
+`.env` file — set `INTEL_DNS_SERVERS` there for the Spamhaus caveat above.
 
 ## Development
 

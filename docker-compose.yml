@@ -2,9 +2,16 @@ services:
   ip-intel-mcp:
     build: .
     image: ip-intel-mcp:latest
-    stdin_open: true
     restart: unless-stopped
+    # INTEL_TRANSPORT: stdio (default, for MCP client launch) or sse.
+    # The host binding below (127.0.0.1:8000) keeps the port localhost-only;
+    # inside the container it must listen on 0.0.0.0 for the mapping to work.
+    ports:
+      - "127.0.0.1:${INTEL_PORT:-8000}:8000"
     environment:
+      INTEL_TRANSPORT: ${INTEL_TRANSPORT:-sse}
+      INTEL_HOST: 0.0.0.0
+      INTEL_PORT: 8000
       INTEL_DNS_SERVERS: ${INTEL_DNS_SERVERS:-}
       INTEL_DNS_TIMEOUT: ${INTEL_DNS_TIMEOUT:-5}
       INTEL_HTTP_TIMEOUT: ${INTEL_HTTP_TIMEOUT:-12}
