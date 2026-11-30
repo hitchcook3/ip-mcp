@@ -83,6 +83,18 @@ docker build -t ip-intel-mcp .
 docker run --dns=192.168.1.1 -i ip-intel-mcp
 ```
 
+Or with Compose:
+
+```bash
+docker compose up -d --build      # build + keep the server container running
+docker compose run --rm ip-intel-mcp   # one-off instance for wiring into a client
+docker compose down
+```
+
+`docker-compose.yml` passes every `INTEL_*` variable through from your shell
+or a `.env` file — set `INTEL_DNS_SERVERS` there for the Spamhaus caveat
+above.
+
 ## Development
 
 ```bash

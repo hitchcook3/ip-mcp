@@ -1,0 +1,12 @@
+services:
+  ip-intel-mcp:
+    build: .
+    image: ip-intel-mcp:latest
+    stdin_open: true
+    restart: unless-stopped
+    environment:
+      INTEL_DNS_SERVERS: ${INTEL_DNS_SERVERS:-}
+      INTEL_DNS_TIMEOUT: ${INTEL_DNS_TIMEOUT:-5}
+      INTEL_HTTP_TIMEOUT: ${INTEL_HTTP_TIMEOUT:-12}
+      INTEL_CACHE_TTL_SECONDS: ${INTEL_CACHE_TTL_SECONDS:-900}
+      INTEL_BLOCKLIST_REFRESH_HOURS: ${INTEL_BLOCKLIST_REFRESH_HOURS:-6}
