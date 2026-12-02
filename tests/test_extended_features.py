@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from ip_intel_mcp import config, intel
@@ -136,13 +138,109 @@ async def test_crtsh_normalizes_names_and_rejects_out_of_domain_entries(monkeypa
             assert params == {"q": "%.example.com", "output": "json"}
             return Response()
 
+    async def postgres_unavailable(domain):
+        raise RuntimeError("connection pool full")
+
+    monkeypatch.setattr(crtsh, "_lookup_postgres", postgres_unavailable)
+    monkeypatch.setattr(crtsh, "_postgres_cooldown_until", 0.0)
     monkeypatch.setattr(crtsh.net, "http", lambda: Client())
     result = await crtsh.lookup("example.com")
+    assert result["source"] == "http_fallback"
+    assert "connection pool full" in result["postgres_error"]
     assert [row["hostname"] for row in result["subdomains"]] == [
         "api.example.com",
         "www.example.com",
     ]
     assert result["subdomains"][0]["certificates"][0]["issuer"] == "Test CA"
+
+
+@pytest.mark.asyncio
+async def test_crtsh_postgres_uses_single_autocommit_web_api_query(monkeypatch):
+    executed = []
+    response = (
+        '[BEGIN_HEADERS]\nContent-Type: application/json\n'
+        '[END_HEADERS]\n'
+        '[{"id": 1, "name_value": "api.example.com"}]'
+    )
+
+    class Cursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def execute(self, query, params=None):
+            executed.append((query, params))
+
+        async def fetchone(self):
+            return (response,)
+
+    class Connection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def cursor(self):
+            return Cursor()
+
+    async def connect(conninfo, connect_timeout, autocommit):
+        assert "host=crt.sh" in conninfo
+        assert connect_timeout == 2
+        assert autocommit is True
+        return Connection()
+
+    monkeypatch.setattr(crtsh.psycopg.AsyncConnection, "connect", connect)
+    records = await crtsh._lookup_postgres("example.com")
+
+    assert records == [{"id": 1, "name_value": "api.example.com"}]
+    assert len(executed) == 1
+    assert "public.web_apis" in executed[0][0]
+    assert executed[0][1] == (
+        "",
+        ["q", "output"],
+        ["%.example.com", "json"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_crtsh_prefers_postgres_when_available(monkeypatch):
+    async def postgres(domain):
+        return [{"id": 2, "name_value": "api.example.com"}]
+
+    async def unexpected_http(domain):
+        raise AssertionError("HTTP should not be used when PostgreSQL succeeds")
+
+    monkeypatch.setattr(crtsh, "_lookup_postgres", postgres)
+    monkeypatch.setattr(crtsh, "_lookup_http", unexpected_http)
+    monkeypatch.setattr(crtsh, "_postgres_cooldown_until", 0.0)
+    result = await crtsh.lookup("example.com")
+
+    assert result["source"] == "postgres"
+    assert result["subdomains"][0]["hostname"] == "api.example.com"
+
+
+@pytest.mark.asyncio
+async def test_crtsh_postgres_timeout_keeps_http_fallback_budget(monkeypatch):
+    async def slow_postgres(domain):
+        await asyncio.sleep(1)
+
+    async def http_fallback(domain):
+        return [{"id": 3, "name_value": "api.example.com"}]
+
+    monkeypatch.setattr(crtsh, "_POSTGRES_TIMEOUT", 0.1)
+    monkeypatch.setattr(crtsh.config, "HTTP_TIMEOUT", 0.05)
+    monkeypatch.setattr(crtsh, "_lookup_postgres", slow_postgres)
+    monkeypatch.setattr(crtsh, "_lookup_http", http_fallback)
+    monkeypatch.setattr(crtsh, "_postgres_cooldown_until", 0.0)
+
+    result = await crtsh.lookup("example.com")
+
+    assert result["source"] == "http_fallback"
+    assert result["subdomains"][0]["hostname"] == "api.example.com"
+    assert "TimeoutError" in result["postgres_error"]
 
 
 @pytest.mark.asyncio

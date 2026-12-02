@@ -67,7 +67,7 @@ and RPKI pivots.
 - **RIPEstat ASN data** — registration and announced-prefix/neighbor data
 - **RIPE Database** — route/route6 objects registered with origin ASNs
 - **PeeringDB** — network type, exchange LANs, and listed facilities (keyless)
-- **crt.sh** — certificate transparency search (keyless; may be unavailable or slow)
+- **crt.sh** — certificate transparency search via its read-only PostgreSQL API, with HTTP fallback
 - **RIPEstat routing** — route-collector paths and RPKI validation
 - **Shodan Search API** — hostname search, only when `SHODAN_API_KEY` is set
 
@@ -107,8 +107,9 @@ Claude Desktop / any MCP client config:
 | `INTEL_HTTP_TIMEOUT` | `5` | Per-request HTTP timeout (s) |
 | `INTEL_LOOKUP_TIMEOUT` | `5` | Overall `investigate_ip_full`, ASN, and route-path lookup wait (s) |
 | `INTEL_BULK_LOOKUP_TIMEOUT` | `10` | Maximum `triage_ips` wait (s) |
-| `INTEL_DOMAIN_DISCOVERY_TIMEOUT` | `15` | Maximum CT-name DNS resolution wait (s) |
+| `INTEL_DOMAIN_DISCOVERY_TIMEOUT` | `30` | Maximum overall domain-discovery wait (s) |
 | `INTEL_RDAP_BOOTSTRAP_TTL_SECONDS` | `86400` | In-memory and disk-cache lifetime for IANA RDAP bootstrap data |
+| `INTEL_CRTSH_POSTGRES_CONNINFO` | crt.sh public guest connection | PostgreSQL connection string for direct crt.sh queries |
 | `INTEL_CACHE_TTL_SECONDS` | `900` | Per-IP response cache (avoids duplicate lookups in one session) |
 | `INTEL_BLOCKLIST_REFRESH_HOURS` | `6` | Blocklist refresh interval |
 | `INTEL_USER_AGENT` | `ip-intel-mcp/0.1` | HTTP User-Agent |
@@ -135,6 +136,16 @@ Claude Desktop / any MCP client config:
 - **RDAP bootstrap cache.** IANA IPv4, IPv6, and ASN service maps are warmed
   at server startup and cached under the configured cache directory; stale
   cached mappings remain usable when IANA is temporarily unavailable.
+- **crt.sh access.** Certificate queries use crt.sh's PostgreSQL `web_apis`
+  function as a single autocommit statement because its public endpoint uses
+  statement pooling. It uses the supported `identities(certificate)` full-text
+  index; the deprecated `certificate_identity` view raises an error and should
+  not be queried directly. The query gets up to 15 seconds; on failure, the
+  server falls back to the HTTP API. The overall domain-discovery budget
+  defaults to 30 seconds to leave time for DNS resolution after a slow
+  certificate query. Timed-out database connections are closed, and repeated
+  failures are briefly suppressed. Searches may still time out. Set
+  `INTEL_CRTSH_POSTGRES_CONNINFO` to override the default guest connection.
 - **Single-flight TTL cache.** Concurrent calls for the same IP share one
   upstream request.
 - **Tor DNSEL is not used** (it answers NXDOMAIN even for known exits); the
