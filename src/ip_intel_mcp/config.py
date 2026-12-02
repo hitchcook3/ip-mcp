@@ -12,6 +12,10 @@ def _int_env(name: str, default: int) -> int:
 HTTP_TIMEOUT = float(os.environ.get("INTEL_HTTP_TIMEOUT", "5"))
 DNS_TIMEOUT = float(os.environ.get("INTEL_DNS_TIMEOUT", "5"))
 LOOKUP_TIMEOUT = float(os.environ.get("INTEL_LOOKUP_TIMEOUT", "5"))
+BULK_LOOKUP_TIMEOUT = float(os.environ.get("INTEL_BULK_LOOKUP_TIMEOUT", "10"))
+DOMAIN_DISCOVERY_TIMEOUT = float(os.environ.get("INTEL_DOMAIN_DISCOVERY_TIMEOUT", "15"))
+MAX_BULK_IPS = 50
+MAX_DOMAIN_DISCOVERY_NAMES = 50
 
 ABUSEIPDB_API_KEY = os.environ.get("ABUSEIPDB_API_KEY")
 VT_API_KEY = os.environ.get("VT_API_KEY")

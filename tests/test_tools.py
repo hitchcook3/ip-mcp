@@ -24,9 +24,18 @@ def test_native_tool_catalog_has_structured_outputs():
         "list_asn_resources",
         "investigate_domain",
         "find_ips_by_hostname",
+        "discover_domain_hosts",
+        "trace_ip_paths",
+        "triage_ips",
         "config",
     }
     assert all(tool.output_schema for tool in tools)
+    assert [resource.name for resource in mcp._resource_manager.list_resources()] == [
+        "blocklists_status"
+    ]
+    assert [prompt.name for prompt in mcp._prompt_manager.list_prompts()] == [
+        "investigate-indicator"
+    ]
 
 
 def test_config_tool_returns_structured_object():
@@ -76,13 +85,13 @@ async def test_full_investigation_returns_completed_sections_when_partial(monkey
     monkeypatch.setattr(intel, "check_ip_reputation", slow)
     monkeypatch.setattr(intel, "get_ip_exposure", completed)
 
-    result = await intel.investigate_ip_full("192.0.2.1")
+    result = await intel.investigate_ip_full("8.8.8.8")
     assert result["partial"] is True
-    assert result["network"] == {"ip": "192.0.2.1"}
-    assert result["exposure"] == {"ip": "192.0.2.1"}
+    assert result["network"] == {"ip": "8.8.8.8"}
+    assert result["exposure"] == {"ip": "8.8.8.8"}
     assert result["reputation"]["status"] == "stale"
     with pytest.raises(TimeoutError):
-        await intel.investigate_ip_full("192.0.2.1", partial=False)
+        await intel.investigate_ip_full("8.8.8.8", partial=False)
 
 
 @pytest.mark.asyncio
@@ -115,6 +124,9 @@ async def test_domain_investigation_resolves_records_and_enriches_apex(monkeypat
 
 @pytest.mark.asyncio
 async def test_asn_lookup_combines_registration_prefixes_and_neighbors(monkeypatch):
+    async def service_for_asn(asn):
+        return {"status": "ok", "service": "https://rdap.example/autnum/"}
+
     async def get_json(url, params=None):
         if "/autnum/" in url:
             return {
@@ -167,6 +179,7 @@ async def test_asn_lookup_combines_registration_prefixes_and_neighbors(monkeypat
             }
         }
 
+    monkeypatch.setattr(ripe_asn.rdap_bootstrap, "service_for_asn", service_for_asn)
     monkeypatch.setattr(ripe_asn.net, "get_json", get_json)
     result = await ripe_asn.lookup("AS127")
 

@@ -12,9 +12,12 @@ API keys. Optional hostname search can use Shodan when an API key is configured.
 | `get_ip_exposure(ip)` | Shodan InternetDB, reverse DNS, Tor Onionoo | Open ports, hostnames, CVEs, CPEs, relay nicknames/flags |
 | `investigate_ip_full(ip)` | All of the above, concurrently | One unified dossier |
 | `refresh_blocklists()` | — | Force blocklist reload, show status |
-| `list_asn_resources(asn)` | RDAP, RIPEstat, RIPE Database | ASN registration, announced prefixes, IRR route objects, upstream/downstream/peer ASNs |
+| `list_asn_resources(asn)` | RDAP, RIPEstat, RIPE Database, PeeringDB | ASN registration, announced prefixes, RIPE IRR route objects, BGP neighbors, exchanges and facilities |
 | `investigate_domain(domain)` | DNS + existing IP tools | A/AAAA, NS, MX, SOA, SPF, DMARC, and apex IP dossiers |
 | `find_ips_by_hostname(hostname)` | Shodan Search API | IP observations associated with a hostname |
+| `discover_domain_hosts(domain, limit=50)` | crt.sh + DNS | Certificate-observed subdomains and current A/AAAA answers |
+| `trace_ip_paths(ip)` | Team Cymru + RIPEstat | Route-collector AS paths and RPKI validation for the announced prefix |
+| `triage_ips(ips)` | Cached blocklists + Team Cymru DNS | Fast, bounded triage for at most 50 IPs |
 | `config` | Environment | Whether optional API-key integrations are configured |
 
 Tool results advertise an output schema and include structured JSON
@@ -23,8 +26,10 @@ should read the structured object directly rather than parse JSON from text.
 Network sources include a `status`:
 `ok` means a fresh successful response (including a valid no-data result),
 `http-404` means the upstream returned 404, and `stale` means a fresh result
-could not be obtained. When supplied by an upstream, `retry_after` reports
-the number of seconds to wait before retrying.
+could not be obtained; `skipped` marks a lookup intentionally omitted for a
+non-global address. When supplied by an upstream, `retry_after` reports
+the number of seconds to wait before retrying. Non-global addresses receive a
+`non_routable` classification and live network lookups are marked `skipped`.
 
 `investigate_ip_full` has a five-second overall wait by default
 (`INTEL_LOOKUP_TIMEOUT`). Its `partial` argument defaults to `true`: if the
@@ -34,20 +39,36 @@ marked `stale`. Set `partial=false` to raise a timeout error instead.
 IP dossiers in flight at a time; `addresses_truncated` indicates when more
 addresses were found.
 `list_asn_resources` combines current RIPEstat announcements, RIPE Database
-route objects, and RDAP registration. Announced/IRR prefixes are not a
-guarantee of every address range delegated to an organization.
+route objects, RDAP registration, and PeeringDB-reported exchanges/facilities.
+RIPE IRR objects are regionally scoped, and announced/IRR prefixes are not a
+guarantee of every address range delegated to an organization. `trace_ip_paths`
+shows BGP route-collector observations—not packet-level traceroutes—and RPKI
+state is specific to the tested prefix and origin ASN.
+`discover_domain_hosts` treats CT names as candidates, resolves at most 50
+names by default, and reports partial DNS results. Certificate history does
+not confirm that a hostname is currently active. `triage_ips` accepts up to
+50 inputs; Cymru DNS is concurrent and bounded, so no fixed sub-100ms latency
+is promised.
+
+The read-only `resource://blocklists/status` resource exposes list counts,
+refresh state, last refresh time, and source errors. The
+`investigate-indicator` prompt guides clients through domain, IP, ASN, route,
+and RPKI pivots.
 
 ## Data sources
 
 **Live, stateless (bounded by configured HTTP/DNS timeouts):**
 - **Team Cymru IP-to-ASN** — DNS TXT on `<reversed-ip>.origin.asn.cymru.com` (IPv4 + IPv6)
-- **RDAP** — `https://rdap.org/ip/<ip>`, redirected to the authoritative RIR
+- **RDAP** — authoritative RIR selected from cached IANA bootstrap files
 - **RIPEstat** — `https://stat.ripe.net/data/prefix-overview/data.json`
 - **Spamhaus ZEN** — DNSBL via `<reversed-ip>.zen.spamhaus.org` (SBL/XBL/PBL)
 - **Shodan InternetDB** — `https://internetdb.shodan.io/<ip>` (keyless)
 - **Tor Onionoo** — `https://onionoo.torproject.org/details?search=<ip>`
 - **RIPEstat ASN data** — registration and announced-prefix/neighbor data
 - **RIPE Database** — route/route6 objects registered with origin ASNs
+- **PeeringDB** — network type, exchange LANs, and listed facilities (keyless)
+- **crt.sh** — certificate transparency search (keyless; may be unavailable or slow)
+- **RIPEstat routing** — route-collector paths and RPKI validation
 - **Shodan Search API** — hostname search, only when `SHODAN_API_KEY` is set
 
 **Cached flat files (refreshed every 6 h by default, matched in-memory in <1 ms):**
@@ -84,7 +105,10 @@ Claude Desktop / any MCP client config:
 | `INTEL_DNS_SERVERS` | system resolver | Comma-separated nameservers. **Set this to a local recursive resolver** (Unbound, systemd-resolved) — Spamhaus ZEN returns error codes (127.255.255.x) for queries via 8.8.8.8 / 1.1.1.1 |
 | `INTEL_DNS_TIMEOUT` | `5` | DNS query timeout (s) |
 | `INTEL_HTTP_TIMEOUT` | `5` | Per-request HTTP timeout (s) |
-| `INTEL_LOOKUP_TIMEOUT` | `5` | Overall `investigate_ip_full` and ASN lookup wait (s) |
+| `INTEL_LOOKUP_TIMEOUT` | `5` | Overall `investigate_ip_full`, ASN, and route-path lookup wait (s) |
+| `INTEL_BULK_LOOKUP_TIMEOUT` | `10` | Maximum `triage_ips` wait (s) |
+| `INTEL_DOMAIN_DISCOVERY_TIMEOUT` | `15` | Maximum CT-name DNS resolution wait (s) |
+| `INTEL_RDAP_BOOTSTRAP_TTL_SECONDS` | `86400` | In-memory and disk-cache lifetime for IANA RDAP bootstrap data |
 | `INTEL_CACHE_TTL_SECONDS` | `900` | Per-IP response cache (avoids duplicate lookups in one session) |
 | `INTEL_BLOCKLIST_REFRESH_HOURS` | `6` | Blocklist refresh interval |
 | `INTEL_USER_AGENT` | `ip-intel-mcp/0.1` | HTTP User-Agent |
@@ -106,10 +130,17 @@ Claude Desktop / any MCP client config:
 - **Non-blocking blocklist warm-up.** A first reputation call returns promptly
   without waiting for the initial download and reports blocklist status
   `stale` until the lists finish loading; subsequent calls use the loaded lists.
+- **Non-global IP short-circuit.** Private, reserved, loopback, and other
+  non-global addresses do not trigger external IP lookups.
+- **RDAP bootstrap cache.** IANA IPv4, IPv6, and ASN service maps are warmed
+  at server startup and cached under the configured cache directory; stale
+  cached mappings remain usable when IANA is temporarily unavailable.
 - **Single-flight TTL cache.** Concurrent calls for the same IP share one
   upstream request.
 - **Tor DNSEL is not used** (it answers NXDOMAIN even for known exits); the
   Tor bulk exit list plus FireHOL's `dm_tor`/`et_tor` cover the same ground.
+- The `config` tool warns when `INTEL_DNS_SERVERS` names a known public
+  resolver that Spamhaus ZEN may refuse.
 - Onionoo's `search` matches IPv4 at /24 granularity, so results are
   filtered to relays that actually use the exact queried address.
 

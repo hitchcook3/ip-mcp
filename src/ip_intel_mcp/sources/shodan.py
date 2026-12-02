@@ -39,6 +39,12 @@ async def find_ips_by_hostname(hostname: str) -> dict:
         data = response.json()
     except ValueError as exc:
         return {"status": "stale", "error": f"Shodan returned invalid JSON: {exc}", "ips": []}
+    if not isinstance(data, dict):
+        return {
+            "status": "stale",
+            "error": "Shodan returned an invalid response shape",
+            "ips": [],
+        }
     if data.get("error"):
         return {
             "status": "stale",
@@ -46,6 +52,14 @@ async def find_ips_by_hostname(hostname: str) -> dict:
             "ips": [],
         }
 
+    matches = data.get("matches", [])
+    if not isinstance(matches, list):
+        return {
+            "status": "stale",
+            "error": "Shodan returned malformed search matches",
+            "ips": [],
+        }
+    malformed = any(not isinstance(item, dict) for item in matches)
     matches = [
         {
             "ip": item.get("ip_str"),
@@ -55,14 +69,15 @@ async def find_ips_by_hostname(hostname: str) -> dict:
             "isp": item.get("isp"),
             "last_seen": item.get("timestamp"),
         }
-        for item in data.get("matches", [])
-        if item.get("ip_str")
+        for item in matches
+        if isinstance(item, dict) and item.get("ip_str")
     ]
     total = data.get("total")
     return {
-        "status": "ok",
+        "status": "stale" if malformed else "ok",
         "enabled": True,
         "ips": matches,
         "total": total,
         "matches_truncated": isinstance(total, int) and total > len(matches),
+        **({"error": "Shodan returned malformed search matches"} if malformed else {}),
     }

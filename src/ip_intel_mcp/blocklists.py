@@ -8,6 +8,7 @@ import heapq
 import ipaddress
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import httpx
 
@@ -105,6 +106,7 @@ class BlocklistStore:
     counts: dict[str, int] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
     retry_afters: dict[str, int] = field(default_factory=dict)
+    last_refreshed_at: str | None = None
     _refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
     _refresh_task: asyncio.Task | None = None
 
@@ -153,6 +155,7 @@ class BlocklistStore:
             self.matchers, self.counts, self.errors = matchers, counts, errors
             self.retry_afters = retry_afters
             self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
+            self.last_refreshed_at = datetime.now(timezone.utc).isoformat()
             return self.status()
 
     def lookup(self, ip: str) -> dict[str, list[str]]:
@@ -171,6 +174,7 @@ class BlocklistStore:
             "status": "stale" if self.errors or not self.matchers else "ok",
             "loaded": bool(self.matchers),
             "refreshing": bool(self._refresh_task and not self._refresh_task.done()),
+            "last_refreshed_at": self.last_refreshed_at,
             "lists": {
                 n: {
                     "status": "stale" if n in self.errors else "ok",

@@ -2,6 +2,8 @@
 PBL (policy/residential). Requires a resolver Spamhaus accepts (not 8.8.8.8
 or 1.1.1.1); set INTEL_DNS_SERVERS to a local recursive resolver if needed."""
 
+import ipaddress
+
 from .. import net
 
 _ZONE = ".zen.spamhaus.org"
@@ -22,6 +24,8 @@ _ERROR_CODES = {
     "127.255.255.254": "blocked resolver",
     "127.255.255.255": "query refused",
 }
+_ERROR_RANGE = ipaddress.ip_network("127.255.255.0/24")
+_LISTING_CODES = {f"127.0.0.{code}" for code in range(2, 12)}
 
 
 async def lookup(ip: str) -> dict:
@@ -30,7 +34,18 @@ async def lookup(ip: str) -> dict:
     except (TimeoutError, RuntimeError) as exc:
         return {"error": str(exc), "listed": None}
 
-    errors = [_ERROR_CODES[a] for a in answers if a in _ERROR_CODES]
+    errors = [
+        _ERROR_CODES.get(answer, f"unknown resolver error code {answer}")
+        for answer in answers
+        if ipaddress.ip_address(answer) in _ERROR_RANGE
+    ]
     if errors:
         return {"error": f"Spamhaus refused query: {', '.join(errors)}", "listed": None}
-    return {"listed": [_CODES[a] for a in answers if a in _CODES], "error": None}
+    return {
+        "listed": [
+            _CODES.get(answer, f"Spamhaus ZEN listing ({answer})")
+            for answer in answers
+            if answer in _LISTING_CODES
+        ],
+        "error": None,
+    }

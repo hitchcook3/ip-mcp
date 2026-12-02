@@ -1,17 +1,24 @@
-"""MCP tool definitions. Transport: stdio by default, HTTP (SSE) when
-INTEL_TRANSPORT=sse — in that case the listener is bound to INTEL_HOST
-(127.0.0.1 unless explicitly overridden)."""
+"""MCP tool definitions. HTTP transports bind to INTEL_HOST, localhost by default."""
 
 import ipaddress
 import os
+from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic import RootModel
 from mcp.server.fastmcp import FastMCP
 
 from . import blocklists, intel
+from .sources import rdap_bootstrap
 
-mcp = FastMCP("ip-intel")
+
+@asynccontextmanager
+async def _lifespan(server):
+    await rdap_bootstrap.warm()
+    yield {}
+
+
+mcp = FastMCP("ip-intel", lifespan=_lifespan)
 ToolOutput = RootModel[dict[str, Any]]
 
 
@@ -111,10 +118,57 @@ async def find_ips_by_hostname(hostname: str) -> ToolOutput:
     return await intel.find_ips_by_hostname(_validate_hostname(hostname))
 
 
+@mcp.tool()
+async def discover_domain_hosts(domain: str, limit: int = 50) -> ToolOutput:
+    """Find certificate-observed subdomains and resolve their current A/AAAA records."""
+    return await intel.discover_domain_hosts(
+        _validate_hostname(domain),
+        limit=limit,
+    )
+
+
+@mcp.tool()
+async def trace_ip_paths(ip: str) -> ToolOutput:
+    """Show RIPEstat route-collector AS paths and RPKI validation for a global IP."""
+    return await intel.trace_ip_paths(_validate_ip(ip))
+
+
+@mcp.tool()
+async def triage_ips(ips: list[str]) -> ToolOutput:
+    """Triage up to 50 IPs with local blocklists and bounded Team Cymru lookups."""
+    return await intel.triage_ips(ips)
+
+
 @mcp.tool(name="config")
 def config_tool() -> ToolOutput:
     """Show which optional API-key integrations are configured, never their values."""
     return intel.get_config()
+
+
+@mcp.resource(
+    "resource://blocklists/status",
+    name="blocklists_status",
+    description="Load state, refresh timestamp, counts, and per-source errors for cached blocklists.",
+    mime_type="application/json",
+)
+def blocklists_status() -> dict:
+    return blocklists.store.status()
+
+
+@mcp.prompt(
+    name="investigate-indicator",
+    description="Guided passive investigation workflow for a domain, IP, or ASN.",
+)
+def investigate_indicator(indicator: str) -> str:
+    return (
+        f"Investigate this indicator: {indicator}\n"
+        "Use investigate_domain for a domain, then pivot from resolved IPs to "
+        "investigate_ip_full. Use list_asn_resources for routing neighbors and "
+        "PeeringDB presence, and trace_ip_paths for route-collector AS paths "
+        "and RPKI state. Treat stale, skipped, incomplete, and not-found data "
+        "as unknown rather than clean. Prefer passive sources and respect each "
+        "source's rate limits."
+    )
 
 
 def main() -> None:
