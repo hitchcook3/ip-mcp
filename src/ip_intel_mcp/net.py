@@ -1,6 +1,8 @@
 """Shared HTTP and DNS helpers used by every intelligence source."""
 
 import ipaddress
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import dns.asyncresolver
@@ -49,6 +51,23 @@ async def get_text(url: str) -> str:
     resp = await http().get(url)
     resp.raise_for_status()
     return resp.text
+
+
+def retry_after(response: httpx.Response) -> int | None:
+    """Return Retry-After as seconds when an upstream supplies it."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 async def resolve(name: str, rtype: str) -> list[str]:

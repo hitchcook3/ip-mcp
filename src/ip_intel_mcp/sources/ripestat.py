@@ -9,12 +9,21 @@ _ENDPOINT = "https://stat.ripe.net/data/prefix-overview/data.json"
 
 async def lookup(ip: str) -> dict:
     try:
-        data = (await net.get_json(_ENDPOINT, params={"resource": ip})).get("data", {})
+        payload = await net.get_json(_ENDPOINT, params={"resource": ip})
     except httpx.HTTPStatusError as exc:
-        return {"error": f"RIPEstat HTTP {exc.response.status_code}"}
+        return {
+            "error": f"RIPEstat HTTP {exc.response.status_code}",
+            "retry_after": net.retry_after(exc.response),
+        }
     except (httpx.HTTPError, ValueError) as exc:
         return {"error": f"RIPEstat failed: {type(exc).__name__}: {exc}"}
 
+    status_code = str(payload.get("status_code", "200"))
+    if status_code != "200":
+        return {
+            "error": f"RIPEstat HTTP {status_code}: {payload.get('status_message', 'upstream error')}",
+        }
+    data = payload.get("data", {})
     return {
         "prefix": data.get("resource"),
         "announced": data.get("is_announced", False),

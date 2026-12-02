@@ -1,12 +1,12 @@
 [project]
 name = "ip-intel-mcp"
 version = "0.1.0"
-description = "Open-data IP intelligence MCP server (no API keys, no paid tiers)"
+description = "Open-data IP intelligence MCP server with optional keyed integrations"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    "mcp>=1.2,<2",
+    "mcp>=1.9,<2",
     "httpx>=0.27",
     "dnspython>=2.6",
 ]

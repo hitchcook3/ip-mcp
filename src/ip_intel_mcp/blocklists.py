@@ -9,6 +9,8 @@ import ipaddress
 import time
 from dataclasses import dataclass, field
 
+import httpx
+
 from . import config, net
 
 SOURCES = {
@@ -102,38 +104,56 @@ class BlocklistStore:
     matchers: dict[str, CIDRSet] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    retry_afters: dict[str, int] = field(default_factory=dict)
     _refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _refresh_task: asyncio.Task | None = None
 
     async def ensure_loaded(self) -> None:
-        if time.monotonic() < self.refresh_after and self.matchers:
+        if time.monotonic() < self.refresh_after:
             return
         async with self._refreshing:
-            if time.monotonic() < self.refresh_after and self.matchers:
+            if time.monotonic() < self.refresh_after:
                 return
-            await self.refresh()
+            if self._refresh_task is not None and not self._refresh_task.done():
+                return
+            if self._refresh_task is not None:
+                self._refresh_task.result()
+            self._refresh_task = asyncio.create_task(self.refresh())
 
     async def refresh(self) -> dict:
-        async def fetch_one(name: str, url: str) -> tuple[str, str | None]:
+        async def fetch_one(name: str, url: str) -> tuple[str, str | None, str | None, int | None]:
             try:
-                return name, await net.get_text(url)
+                return name, await net.get_text(url), None, None
+            except httpx.HTTPStatusError as exc:
+                return (
+                    name,
+                    None,
+                    f"HTTP {exc.response.status_code}",
+                    net.retry_after(exc.response),
+                )
             except Exception as exc:
-                return name, f"{type(exc).__name__}: {exc}"
+                return name, None, f"{type(exc).__name__}: {exc}", None
 
-        results = await asyncio.gather(*(fetch_one(n, u) for n, u in SOURCES.items()))
-        matchers, counts, errors = {}, {}, {}
-        for name, text in results:
-            if not isinstance(text, str):
-                errors[name] = str(text)
-                continue
-            cidr_set = CIDRSet()
-            for network in parse_cidrs(text):
-                cidr_set.add(network, name)
-            cidr_set.build()
-            matchers[name] = cidr_set
-            counts[name] = len(cidr_set._starts)
-        self.matchers, self.counts, self.errors = matchers, counts, errors
-        self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
-        return self.status()
+        async with self._refreshing:
+            results = await asyncio.gather(*(fetch_one(n, u) for n, u in SOURCES.items()))
+            matchers, counts, errors, retry_afters = {}, {}, {}, {}
+            for name, text, error, retry_after in results:
+                if error is not None:
+                    errors[name] = error
+                    if retry_after is not None:
+                        retry_afters[name] = retry_after
+                    continue
+                assert text is not None
+                cidr_set = CIDRSet()
+                for network in parse_cidrs(text):
+                    cidr_set.add(network, name)
+                cidr_set.build()
+                matchers[name] = cidr_set
+                counts[name] = len(cidr_set._starts)
+            self.matchers, self.counts, self.errors = matchers, counts, errors
+            self.retry_afters = retry_afters
+            self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
+            return self.status()
 
     def lookup(self, ip: str) -> dict[str, list[str]]:
         hits = {}
@@ -148,9 +168,20 @@ class BlocklistStore:
 
     def status(self) -> dict:
         return {
+            "status": "stale" if self.errors or not self.matchers else "ok",
             "loaded": bool(self.matchers),
-            "lists": {n: {"networks": self.counts.get(n, 0)} for n in SOURCES},
+            "refreshing": bool(self._refresh_task and not self._refresh_task.done()),
+            "lists": {
+                n: {
+                    "status": "stale" if n in self.errors else "ok",
+                    "networks": self.counts.get(n, 0),
+                    "error": self.errors.get(n),
+                    "retry_after": self.retry_afters.get(n),
+                }
+                for n in SOURCES
+            },
             "errors": self.errors or None,
+            "retry_after": self.retry_afters or None,
             "refresh_seconds": config.BLOCKLIST_REFRESH_SECONDS,
         }
 
