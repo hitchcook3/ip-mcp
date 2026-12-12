@@ -1,35 +1,59 @@
-"""RIPEstat Data API: global BGP routing status for an IP/prefix (open, keyless)."""
+"""RIPEstat Data API endpoints (open, keyless): BGP prefix overview,
+geolocation, and the authoritative abuse-contact finder."""
 
 import httpx
 
 from .. import net
 
-_ENDPOINT = "https://stat.ripe.net/data/prefix-overview/data.json"
+_BASE = "https://stat.ripe.net/data"
+
+
+async def _data(endpoint: str, ip: str) -> dict | None:
+    try:
+        return (await net.get_json(f"{_BASE}/{endpoint}/data.json", params={"resource": ip})).get("data", {})
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"RIPEstat {endpoint} HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError(f"RIPEstat {endpoint} failed: {type(exc).__name__}: {exc}") from exc
 
 
 async def lookup(ip: str) -> dict:
     try:
-        payload = await net.get_json(_ENDPOINT, params={"resource": ip})
-    except httpx.HTTPStatusError as exc:
-        return {
-            "error": f"RIPEstat HTTP {exc.response.status_code}",
-            "retry_after": net.retry_after(exc.response),
-        }
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"error": f"RIPEstat failed: {type(exc).__name__}: {exc}"}
-
-    status_code = str(payload.get("status_code", "200"))
-    if status_code != "200":
-        return {
-            "error": f"RIPEstat HTTP {status_code}: {payload.get('status_message', 'upstream error')}",
-        }
-    data = payload.get("data", {})
+        data = await _data("prefix-overview", ip)
+    except RuntimeError as exc:
+        return {"error": str(exc)}
     return {
         "prefix": data.get("resource"),
         "announced": data.get("is_announced", False),
-        "asns": [
-            {"asn": a.get("asn"), "holder": a.get("holder")} for a in data.get("asns", [])
-        ],
+        "asns": [{"asn": a.get("asn"), "holder": a.get("holder")} for a in data.get("asns", [])],
         "block": data.get("block"),
+        "error": None,
+    }
+
+
+async def geoloc(ip: str) -> dict:
+    try:
+        data = await _data("geoloc", ip)
+    except RuntimeError as exc:
+        return {"error": str(exc)}
+    located = data.get("located_resources") or []
+    locations = located[0].get("locations", []) if located else []
+    return {
+        "locations": [
+            {"country": l.get("country"), "city": l.get("city")}
+            for l in locations
+        ] or None,
+        "error": None,
+    }
+
+
+async def abuse_contact(ip: str) -> dict:
+    try:
+        data = await _data("abuse-contact-finder", ip)
+    except RuntimeError as exc:
+        return {"error": str(exc)}
+    return {
+        "abuse_contacts": data.get("abuse_contacts") or None,
+        "authoritative_rir": data.get("authoritative_rir"),
         "error": None,
     }

@@ -67,3 +67,28 @@ def test_cidr_set_ipv6():
     assert s.lookup("2a01:0:ffff::1") == ["x"]
     assert s.lookup("2a01:1::1") == []
     assert s.lookup("2a02::1") == []
+
+
+IANA_CSV = '''Address Block,Name,RFC,Allocation Date,Termination Date,Source,Destination,Forwardable,Globally Reachable,Reserved-by-Protocol
+0.0.0.0/8,"""This network""","[RFC 791, Section 3.2]",1981-09,N/A,True,False,False,False,True
+10.0.0.0/8,"Private-Use","[RFC 1918]",1996-02,N/A,True,True,False,False,False
+100.64.0.0/10,"Shared Address Space","[RFC 6598]",2012-04,N/A,True,True,False,False,False
+1.2.3.0/24,Some-Allocation,[RFC 1],1996-02,N/A,True,True,True,True,False
+'''
+
+
+def test_parse_bogons():
+    from ip_intel_mcp.blocklists import parse_bogons
+    nets = {str(n) for n in parse_bogons(IANA_CSV)}
+    assert nets == {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10"}
+
+
+def test_bogon_set_matches_rfc1918():
+    from ip_intel_mcp.blocklists import CIDRSet, parse_bogons
+    s = CIDRSet()
+    for n in parse_bogons(IANA_CSV):
+        s.add(n, "bogons")
+    s.build()
+    assert s.lookup("10.1.2.3") == ["bogons"]
+    assert s.lookup("100.64.0.1") == ["bogons"]
+    assert s.lookup("1.2.3.4") == []

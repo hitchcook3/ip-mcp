@@ -9,17 +9,8 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-HTTP_TIMEOUT = float(os.environ.get("INTEL_HTTP_TIMEOUT", "5"))
+HTTP_TIMEOUT = float(os.environ.get("INTEL_HTTP_TIMEOUT", "12"))
 DNS_TIMEOUT = float(os.environ.get("INTEL_DNS_TIMEOUT", "5"))
-LOOKUP_TIMEOUT = float(os.environ.get("INTEL_LOOKUP_TIMEOUT", "5"))
-BULK_LOOKUP_TIMEOUT = float(os.environ.get("INTEL_BULK_LOOKUP_TIMEOUT", "10"))
-DOMAIN_DISCOVERY_TIMEOUT = float(os.environ.get("INTEL_DOMAIN_DISCOVERY_TIMEOUT", "30"))
-MAX_BULK_IPS = 50
-MAX_DOMAIN_DISCOVERY_NAMES = 50
-
-ABUSEIPDB_API_KEY = os.environ.get("ABUSEIPDB_API_KEY")
-VT_API_KEY = os.environ.get("VT_API_KEY")
-SHODAN_API_KEY = os.environ.get("SHODAN_API_KEY")
 
 _CACHE_TTL_SECONDS = _int_env("INTEL_CACHE_TTL_SECONDS", 900)
 BLOCKLIST_REFRESH_SECONDS = _int_env("INTEL_BLOCKLIST_REFRESH_HOURS", 6) * 3600
