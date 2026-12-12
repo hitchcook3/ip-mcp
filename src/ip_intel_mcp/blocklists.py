@@ -10,6 +10,9 @@ import ipaddress
 import io
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import httpx
 
 from . import config, net
 
@@ -29,7 +32,7 @@ SOURCES = {
 }
 
 # IANA special-purpose registries: rows with Globally Reachable = False are
-# bogons (RFC1918, CGNAT, loopback, ...). Used to short-circuit lookups.
+# bogons (RFC1918, CGNAT, loopback, ...). Complements ipaddress.is_global.
 BOGON_SOURCES = {
     "iana_v4": "https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry-1.csv",
     "iana_v6": "https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry-1.csv",
@@ -81,7 +84,7 @@ def parse_bogons(text: str):
 
 @dataclass
 class CIDRSet:
-    """Sorted list of disjoint (start, end) integer ranges -> set of labels."""
+    """Sorted, merged list of (start, end) integer ranges -> set of labels."""
 
     _pending: list[tuple[int, int, str]] = field(default_factory=list)
     _starts: list[int] = field(default_factory=list)
@@ -135,59 +138,74 @@ class BlocklistStore:
     matchers: dict[str, CIDRSet] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    retry_afters: dict[str, int] = field(default_factory=dict)
+    last_refreshed_at: str | None = None
     _refreshing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _refresh_task: asyncio.Task | None = None
 
     async def ensure_loaded(self) -> None:
-        if time.monotonic() < self.refresh_after and self.matchers:
+        if time.monotonic() < self.refresh_after:
             return
         async with self._refreshing:
-            if time.monotonic() < self.refresh_after and self.matchers:
+            if time.monotonic() < self.refresh_after:
                 return
-            await self.refresh()
+            if self._refresh_task is not None and not self._refresh_task.done():
+                return
+            if self._refresh_task is not None:
+                self._refresh_task.result()
+            self._refresh_task = asyncio.create_task(self.refresh())
 
     async def refresh(self) -> dict:
-        async def fetch_parsed(name: str, url: str, parser):
+        async def fetch_one(name: str, url: str) -> tuple[str, str | None, str | None, int | None]:
             try:
-                return name, parser(await net.get_text(url)), None
+                return name, await net.get_text(url), None, None
+            except httpx.HTTPStatusError as exc:
+                return (
+                    name,
+                    None,
+                    f"HTTP {exc.response.status_code}",
+                    net.retry_after(exc.response),
+                )
             except Exception as exc:
-                return name, None, f"{type(exc).__name__}: {exc}"
+                return name, None, f"{type(exc).__name__}: {exc}", None
 
-        networks: dict[str, list] = {}
-        errors: dict[str, str] = {}
-        for name, url in SOURCES.items():
-            name, parsed, err = await fetch_parsed(name, url, parse_cidrs)
-            if parsed is not None:
-                networks[name] = parsed
-            else:
-                errors[name] = err
-
-        bogons: list = []
-        for name, url in BOGON_SOURCES.items():
-            name, parsed, err = await fetch_parsed(name, url, parse_bogons)
-            if parsed is not None:
-                bogons.extend(parsed)
-            else:
-                errors[name] = err
-
-        matchers, counts = {}, {}
-        for name, nets in networks.items():
-            cidr_set = CIDRSet()
-            for network in nets:
-                cidr_set.add(network, name)
-            cidr_set.build()
-            matchers[name] = cidr_set
-            counts[name] = len(cidr_set._starts)
-
-        bogon_set = CIDRSet()
-        for network in bogons:
-            bogon_set.add(network, "bogons")
-        bogon_set.build()
-        matchers["bogons"] = bogon_set
-        counts["bogons"] = len(bogon_set._starts)
-
-        self.matchers, self.counts, self.errors = matchers, counts, errors
-        self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
-        return self.status()
+        async with self._refreshing:
+            results = await asyncio.gather(*(fetch_one(n, u) for n, u in SOURCES.items()))
+            bogon_results = await asyncio.gather(
+                *(fetch_one(n, u) for n, u in BOGON_SOURCES.items())
+            )
+            matchers, counts, errors, retry_afters = {}, {}, {}, {}
+            for name, text, error, retry_after in results:
+                if error is not None:
+                    errors[name] = error
+                    if retry_after is not None:
+                        retry_afters[name] = retry_after
+                    continue
+                assert text is not None
+                cidr_set = CIDRSet()
+                for network in parse_cidrs(text):
+                    cidr_set.add(network, name)
+                cidr_set.build()
+                matchers[name] = cidr_set
+                counts[name] = len(cidr_set._starts)
+            bogon_set = CIDRSet()
+            for name, text, error, retry_after in bogon_results:
+                if error is not None:
+                    errors[name] = error
+                    if retry_after is not None:
+                        retry_afters[name] = retry_after
+                    continue
+                assert text is not None
+                for network in parse_bogons(text):
+                    bogon_set.add(network, "bogons")
+            bogon_set.build()
+            matchers["bogons"] = bogon_set
+            counts["bogons"] = len(bogon_set._starts)
+            self.matchers, self.counts, self.errors = matchers, counts, errors
+            self.retry_afters = retry_afters
+            self.refresh_after = time.monotonic() + config.BLOCKLIST_REFRESH_SECONDS
+            self.last_refreshed_at = datetime.now(timezone.utc).isoformat()
+            return self.status()
 
     def lookup(self, ip: str) -> dict[str, list[str]]:
         hits = {}
@@ -205,9 +223,21 @@ class BlocklistStore:
 
     def status(self) -> dict:
         return {
+            "status": "stale" if self.errors or not self.matchers else "ok",
             "loaded": bool(self.matchers),
-            "lists": {n: {"networks": self.counts.get(n, 0)} for n in (*SOURCES, "bogons")},
+            "refreshing": bool(self._refresh_task and not self._refresh_task.done()),
+            "last_refreshed_at": self.last_refreshed_at,
+            "lists": {
+                n: {
+                    "status": "stale" if n in self.errors else "ok",
+                    "networks": self.counts.get(n, 0),
+                    "error": self.errors.get(n),
+                    "retry_after": self.retry_afters.get(n),
+                }
+                for n in (*SOURCES, "bogons")
+            },
             "errors": self.errors or None,
+            "retry_after": self.retry_afters or None,
             "refresh_seconds": config.BLOCKLIST_REFRESH_SECONDS,
         }
 

@@ -45,7 +45,10 @@ async def lookup(ip: str) -> dict:
     try:
         data = await net.get_json(_ENDPOINT, params={"search": address, "type": "relay"})
     except httpx.HTTPStatusError as exc:
-        return {"error": f"Onionoo HTTP {exc.response.status_code}"}
+        return {
+            "error": f"Onionoo HTTP {exc.response.status_code}",
+            "retry_after": net.retry_after(exc.response),
+        }
     except (httpx.HTTPError, ValueError) as exc:
         return {"error": f"Onionoo failed: {type(exc).__name__}: {exc}"}
 

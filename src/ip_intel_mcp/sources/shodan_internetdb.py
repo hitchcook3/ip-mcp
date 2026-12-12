@@ -17,11 +17,20 @@ async def lookup(ip: str) -> dict:
     if resp.status_code == 404:
         return {"error": "no InternetDB data for this IP"}
     if resp.status_code == 429:
-        return {"error": "InternetDB rate limit reached"}
+        return {
+            "error": "InternetDB rate limit reached",
+            "retry_after": net.retry_after(resp),
+        }
     if resp.status_code != 200:
-        return {"error": f"InternetDB HTTP {resp.status_code}"}
+        return {
+            "error": f"InternetDB HTTP {resp.status_code}",
+            "retry_after": net.retry_after(resp),
+        }
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        return {"error": f"InternetDB returned invalid JSON: {exc}"}
     return {
         "ports": data.get("ports") or [],
         "hostnames": data.get("hostnames") or [],
